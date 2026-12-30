@@ -68,8 +68,8 @@ export function loadSharedLongcatSprite(pose: LongcatPose): Promise<HTMLImageEle
   return promise;
 }
 
-export function getCachedLongcatSprite(pose: LongcatPose): HTMLImageElement | null {
-  return sharedSprites[pose].image;
+export function hasLongcatSprites(): boolean {
+  return Boolean(sharedSprites.noodle.image && sharedSprites.sit.image);
 }
 
 interface ScaledSpriteSet {
@@ -101,7 +101,7 @@ function downsampleRegion(
   sh: number,
   dstW: number,
   dstH: number,
-): HTMLCanvasElement {
+): HTMLCanvasElement | null {
   const targetW = Math.max(1, Math.round(dstW));
   const targetH = Math.max(1, Math.round(dstH));
 
@@ -129,11 +129,10 @@ function downsampleRegion(
 
   const out = createCanvas(targetW, targetH);
   const octx = out.getContext("2d");
-  if (octx) {
-    octx.imageSmoothingEnabled = true;
-    octx.imageSmoothingQuality = "high";
-    octx.drawImage(curSource, curSx, curSy, curSw, curSh, 0, 0, targetW, targetH);
-  }
+  if (!octx) return null;
+  octx.imageSmoothingEnabled = true;
+  octx.imageSmoothingQuality = "high";
+  octx.drawImage(curSource, curSx, curSy, curSw, curSh, 0, 0, targetW, targetH);
   return out;
 }
 
@@ -162,14 +161,27 @@ function getScaledSprites(layout: LongcatLayout, dpr: number): ScaledSpriteSet |
   const midSrcY = cut1 + 2;
   const midSrcH = Math.max(4, cut2 - cut1 - 4);
 
-  const built: ScaledSpriteSet = {
-    key,
-    upper: downsampleRegion(noodleImg, 0, 0, width, cut1, width * pxScale, cut1 * pxScale),
-    mid: downsampleRegion(noodleImg, midSrcX, midSrcY, midSrcW, midSrcH, midSrcW * pxScale, (cut2 - cut1) * pxScale),
-    lower: downsampleRegion(noodleImg, 0, cut2, width, height - cut2, width * pxScale, (height - cut2) * pxScale),
-    sit: downsampleRegion(sitImg, 0, 0, sitW, sitH, sitW * sitPxScale, sitH * sitPxScale),
-  };
+  const upper = downsampleRegion(noodleImg, 0, 0, width, cut1, width * pxScale, cut1 * pxScale);
+  const mid = downsampleRegion(
+    noodleImg,
+    midSrcX,
+    midSrcY,
+    midSrcW,
+    midSrcH,
+    midSrcW * pxScale,
+    (cut2 - cut1) * pxScale,
+  );
+  const lower = downsampleRegion(noodleImg, 0, cut2, width, height - cut2, width * pxScale, (height - cut2) * pxScale);
+  const sit = downsampleRegion(sitImg, 0, 0, sitW, sitH, sitW * sitPxScale, sitH * sitPxScale);
+  if (!upper || !mid || !lower || !sit) return null;
 
+  // A restored canvas is blank. Rebuild the complete set from the original images on next use.
+  const built = { key, upper, mid, lower, sit };
+  const invalidate = () => {
+    const index = scaledCache.indexOf(built);
+    if (index !== -1) scaledCache.splice(index, 1);
+  };
+  for (const sprite of [upper, mid, lower, sit]) sprite.addEventListener("contextlost", invalidate, { once: true });
   scaledCache.push(built);
   if (scaledCache.length > MAX_SCALED_CACHE) scaledCache.shift();
   return built;
@@ -352,7 +364,7 @@ function renderNoodle(
   renderNoodleUpper(ctx, sprites.upper, centerX, layout, anim.headSquash, upperBottomY, overlap);
 }
 
-export function createLongcatRenderer(canvas: HTMLCanvasElement): LongcatRenderer | null {
+export function createLongcatRenderer(canvas: HTMLCanvasElement, onUnavailable: () => void): LongcatRenderer | null {
   const ctx = canvas.getContext("2d", { alpha: true });
   if (!ctx) return null;
 
@@ -386,7 +398,7 @@ export function createLongcatRenderer(canvas: HTMLCanvasElement): LongcatRendere
     render(cssWidth, cssHeight, dpr, centerX, layout, anim) {
       if (cssWidth <= 0 || cssHeight <= 0) return;
       const sprites = getScaledSprites(layout, dpr);
-      if (!sprites) return;
+      if (!sprites) return onUnavailable();
 
       ensureSize(cssWidth, cssHeight, dpr);
       ctx.setTransform(1, 0, 0, 1, 0, 0);

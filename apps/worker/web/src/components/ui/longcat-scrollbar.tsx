@@ -21,7 +21,7 @@ import {
 } from "./longcatScrollbarMath";
 import {
   createLongcatRenderer,
-  getCachedLongcatSprite,
+  hasLongcatSprites,
   type LongcatRenderer,
   loadSharedLongcatSprite,
 } from "./longcatScrollbarRenderer";
@@ -434,9 +434,7 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
   const desktopEnabled = useMediaQuery(DESKTOP_FINE_POINTER_QUERY, ENABLE_LONGCAT_SCROLLBAR);
   const reducedMotion = useMediaQuery(REDUCED_MOTION_QUERY, desktopEnabled);
   const [canFit, setCanFit] = useState<boolean>(true);
-  const [renderReady, setRenderReady] = useState<boolean>(() =>
-    Boolean(getCachedLongcatSprite("noodle") && getCachedLongcatSprite("sit")),
-  );
+  const [renderReady, setRenderReady] = useState(hasLongcatSprites);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -630,41 +628,56 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
     }
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let cancelled = false;
-    const renderer = createLongcatRenderer(canvas);
-    if (!renderer) {
+    let active = true;
+    const fallback = () => {
       updateRenderReady(false);
+      endDragRef.current(true);
+      const track = trackRef.current;
+      if (track) setTrackFlags(track, state, false, false);
+      clearHoverFlag(track, state);
+      state.rc.pose = null;
+    };
+    const renderer = createLongcatRenderer(canvas, fallback);
+    if (!renderer) {
+      fallback();
       return;
     }
     state.renderer = renderer;
-    state.rc = createInitialRenderCache();
-
-    if (getCachedLongcatSprite("noodle") && getCachedLongcatSprite("sit")) {
-      updateRenderReady(true);
+    const drawWhenReady = () => {
+      if (!active || !hasLongcatSprites()) return;
+      state.rc = createInitialRenderCache();
+      state.metrics.dirty = true;
       state.scrollDirty = true;
+      updateRenderReady(true);
       syncFrame();
+      scheduleFrame();
+    };
+    const onLost = () => {
+      active = false;
+      fallback();
+    };
+    const onRestored = () => {
+      active = true;
+      drawWhenReady();
+    };
+    canvas.addEventListener("contextlost", onLost);
+    canvas.addEventListener("contextrestored", onRestored);
+
+    if (hasLongcatSprites()) {
+      drawWhenReady();
     } else {
       updateRenderReady(false);
       Promise.all([loadSharedLongcatSprite("noodle"), loadSharedLongcatSprite("sit")])
-        .then(() => {
-          if (cancelled) return;
-          updateRenderReady(true);
-          state.metrics.dirty = true;
-          state.scrollDirty = true;
-          syncFrame();
-          scheduleFrame();
-        })
+        .then(drawWhenReady)
         .catch(() => {
-          if (cancelled) return;
-          updateRenderReady(false);
-          endDragRef.current(true);
-          renderer.clear();
-          syncFrame();
+          if (active) fallback();
         });
     }
 
     return () => {
-      cancelled = true;
+      active = false;
+      canvas.removeEventListener("contextlost", onLost);
+      canvas.removeEventListener("contextrestored", onRestored);
       renderer.dispose();
       state.renderer = null;
       state.rc = createInitialRenderCache();
@@ -894,7 +907,7 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
       writeTargetScrollTop(jump.scrollTop, targetRef?.current ?? null);
       markScrolling();
       syncFrame();
-      startDrag(event, jump.localHeadTop);
+      if (state.dom.interactive) startDrag(event, jump.localHeadTop);
     },
     [isElementMode, markScrolling, startDrag, state, syncFrame, targetRef],
   );
