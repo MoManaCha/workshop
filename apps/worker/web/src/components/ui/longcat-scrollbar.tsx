@@ -16,6 +16,7 @@ import {
   type LongcatFrameBudget,
   type LongcatLayout,
   type LongcatPose,
+  resetLongcatFrameBudgetWindow,
   stepLongcatAnim,
   updateLongcatFrameBudget,
 } from "./longcatScrollbarMath";
@@ -29,8 +30,14 @@ import {
 /** Single toggle to enable or disable the desktop longcat scrollbar site-wide. */
 const ENABLE_LONGCAT_SCROLLBAR = true;
 
-/** Initial `data-longcat-scroll-host` value so scroll containers reserve gutter space on first paint. */
-export const LONGCAT_INITIAL_HOST_STATE = ENABLE_LONGCAT_SCROLLBAR ? "pending" : undefined;
+/** Module-shared low-power latch so modal scrollbars fall back to native immediately once sustained software/slow rendering is detected. */
+let sharedLowPower = false;
+
+/** Initial `data-longcat-scroll-host` value so scroll containers reserve gutter space on first paint unless already in low-power fallback. */
+export function getInitialLongcatHostState(): "pending" | "fallback" | undefined {
+  if (!ENABLE_LONGCAT_SCROLLBAR) return undefined;
+  return sharedLowPower ? "fallback" : "pending";
+}
 
 const DESKTOP_FINE_POINTER_QUERY = "(hover: hover) and (pointer: fine) and (min-width: 769px)";
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
@@ -43,7 +50,9 @@ const HEAD_SQUASH_HOVER = 0.95;
 const HEAD_SQUASH_PRESSED = 0.85;
 const MAX_SCROLL_JELLY = 2.6;
 const MAX_RELEASE_JELLY = 3.2;
-const MIN_IDLE_ANIM_INTERVAL_MS = 15;
+const MIN_IDLE_ANIM_INTERVAL_MS = 12;
+const IDLE_ANIM_DEFER_MS = 12;
+const HIGH_REFRESH_FRAME_MS = 12;
 const TRACK_CONTAIN_STYLE = { contain: "layout style" } as const;
 
 interface ScrollGeometry {
@@ -105,11 +114,14 @@ interface EngineState {
   scrollIdleTimer: number | null;
   pressTimer: number | null;
   settleTimer: number | null;
+  idleAnimTimer: number | null;
   dragStartedAt: number;
   rafId: number | null;
   lastFrameTime: number | null;
+  highRefreshDisplay: boolean;
   lastRenderTime: number;
   scrollDirty: boolean;
+  interactionActive: boolean;
 }
 
 function createInitialAnim(): LongcatAnimState {
@@ -132,7 +144,7 @@ function createInitialRenderCache(): RenderCache {
   };
 }
 
-function createEngineState(initialReady: boolean, reducedMotion: boolean): EngineState {
+function createEngineState(initialReady: boolean, reducedMotion: boolean, initialLowPower: boolean): EngineState {
   return {
     renderer: null,
     renderReady: initialReady,
@@ -147,15 +159,18 @@ function createEngineState(initialReady: boolean, reducedMotion: boolean): Engin
     pressedVisual: false,
     reducedMotion,
     anim: createInitialAnim(),
-    budget: { lastSampleTime: null, slowFrames: 0, fastFrames: 0, lowPower: false },
+    budget: { lastSampleTime: null, slowFrames: 0, fastFrames: 0, lowPower: initialLowPower },
     scrollIdleTimer: null,
     pressTimer: null,
     settleTimer: null,
+    idleAnimTimer: null,
     dragStartedAt: 0,
     rafId: null,
     lastFrameTime: null,
+    highRefreshDisplay: false,
     lastRenderTime: 0,
     scrollDirty: true,
+    interactionActive: false,
   };
 }
 
@@ -205,18 +220,19 @@ function renderCanvasIfChanged(
   const headSquash = freezeAnim ? HEAD_SQUASH_IDLE : state.anim.headSquash;
   const sitBounceQ = freezeAnim ? 1 : state.anim.sitBounceQ;
 
+  const posEps = Math.max(0.05, 0.2 / dpr);
   const unchanged =
     rc.pose === layout.pose &&
-    Math.abs(rc.headTop - layout.headTop) < 0.02 &&
-    Math.abs(rc.feetBottom - layout.feetBottom) < 0.02 &&
+    Math.abs(rc.headTop - layout.headTop) < posEps &&
+    Math.abs(rc.feetBottom - layout.feetBottom) < posEps &&
     rc.catWidth === layout.catWidth &&
     rc.trackHeight === trackHeight &&
     rc.dpr === dpr &&
-    Math.abs(rc.jelly - jelly) < 0.005 &&
-    (jelly === 0 || Math.abs(rc.jellyPhase - jellyPhase) < 0.001) &&
-    Math.abs(rc.headSquash - headSquash) < 0.0005 &&
-    Math.abs(rc.sitStretch - layout.sitStretch) < 0.0005 &&
-    Math.abs(rc.sitBounceQ - sitBounceQ) < 0.0005;
+    Math.abs(rc.jelly - jelly) < 0.01 &&
+    (jelly === 0 || Math.abs(rc.jellyPhase - jellyPhase) < 0.002) &&
+    Math.abs(rc.headSquash - headSquash) < 0.001 &&
+    Math.abs(rc.sitStretch - layout.sitStretch) < 0.001 &&
+    Math.abs(rc.sitBounceQ - sitBounceQ) < 0.001;
   if (unchanged) return;
 
   rc.pose = layout.pose;
@@ -257,11 +273,212 @@ function clearHoverFlag(trackEl: HTMLDivElement | null, state: EngineState): voi
   if (trackEl) delete trackEl.dataset.headHover;
 }
 
-function clearSettleTimer(state: EngineState): void {
-  if (state.settleTimer !== null) {
-    window.clearTimeout(state.settleTimer);
-    state.settleTimer = null;
+function clearTimer(timerId: number | null): null {
+  if (timerId !== null) window.clearTimeout(timerId);
+  return null;
+}
+
+function clearScrollingFlag(trackEl: HTMLDivElement | null, state: EngineState): void {
+  if (!state.dom.scrolling) return;
+  state.dom.scrolling = false;
+  if (trackEl) delete trackEl.dataset.scrolling;
+}
+
+function pauseInteraction(state: EngineState, endDrag: (silent?: boolean) => void): void {
+  state.settleTimer = clearTimer(state.settleTimer);
+  state.idleAnimTimer = clearTimer(state.idleAnimTimer);
+  endDrag(true);
+  state.interactionActive = false;
+  resetLongcatFrameBudgetWindow(state.budget);
+  state.anim = createInitialAnim();
+}
+
+/**
+ * Sample frame budget only during active user scroll/drag so cold page loads or modal opens
+ * never trip low-power fallback. Returns `true` when an element scrollbar falls back to native.
+ */
+function sampleFrameBudget(
+  trackEl: HTMLDivElement,
+  state: EngineState,
+  isElementMode: boolean,
+  nowMs: number | undefined,
+  endDrag: (silent?: boolean) => void,
+  onElementFallback: () => void,
+): boolean {
+  if (isElementMode && state.budget.lowPower) return true;
+  if (!isElementMode && sharedLowPower && !state.budget.lowPower) {
+    state.budget.lowPower = true;
   }
+  if (!(state.interactionActive || state.drag !== null)) {
+    resetLongcatFrameBudgetWindow(state.budget);
+    return false;
+  }
+  if (nowMs === undefined || !updateLongcatFrameBudget(state.budget, nowMs)) return false;
+  sharedLowPower = state.budget.lowPower;
+  if (state.budget.lowPower) {
+    state.anim = createInitialAnim();
+    if (isElementMode) {
+      pauseInteraction(state, endDrag);
+      clearHoverFlag(trackEl, state);
+      clearScrollingFlag(trackEl, state);
+      setTrackFlags(trackEl, state, false, false);
+      if (state.renderer) {
+        state.rc.pose = null;
+        state.renderer.clear();
+      }
+      onElementFallback();
+      return true;
+    }
+  }
+  return false;
+}
+
+function attachScrollbarListeners(params: {
+  isElementMode: boolean;
+  trackEl: HTMLDivElement | null;
+  targetEl: HTMLElement | null;
+  contentEl: HTMLElement | null;
+  trackRef: RefObject<HTMLDivElement | null>;
+  state: EngineState;
+  markScrolling: () => void;
+  scheduleFrame: () => void;
+  syncFrame: () => boolean;
+  endDrag: (silent?: boolean) => void;
+}): () => void {
+  const {
+    isElementMode,
+    trackEl,
+    targetEl,
+    contentEl,
+    trackRef,
+    state,
+    markScrolling,
+    scheduleFrame,
+    syncFrame,
+    endDrag,
+  } = params;
+  const scrollTarget: Window | HTMLElement | null = isElementMode ? targetEl : window;
+  const cancelRaf = () => {
+    state.idleAnimTimer = clearTimer(state.idleAnimTimer);
+    if (state.rafId !== null) {
+      window.cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+      state.lastFrameTime = null;
+    }
+  };
+  const onScroll = () => {
+    markScrolling();
+    scheduleFrame();
+  };
+  const onLayoutChange = () => {
+    state.metrics.dirty = true;
+    state.scrollDirty = true;
+    scheduleFrame();
+  };
+  const onWheel = (event: WheelEvent) => {
+    if (targetEl) forwardElementWheel(event, targetEl);
+  };
+  // Yield pending tail frames immediately so clicks (e.g. opening a lightbox) get the next frame,
+  // then settle the canvas to neutral once the interaction frame passes.
+  const onExternalPointerDown = (event: PointerEvent) => {
+    if (state.drag || state.scrollDirty || (state.rafId === null && state.idleAnimTimer === null)) return;
+    if (trackEl && event.target instanceof Node && trackEl.contains(event.target)) return;
+    cancelRaf();
+    state.interactionActive = false;
+    resetLongcatFrameBudgetWindow(state.budget);
+    clearHoverFlag(trackEl, state);
+    state.anim = createInitialAnim();
+    state.settleTimer = clearTimer(state.settleTimer);
+    state.settleTimer = window.setTimeout(() => {
+      state.settleTimer = null;
+      if (!trackRef.current || isScrollbarLocked(isElementMode, trackRef.current)) return;
+      state.scrollDirty = true;
+      scheduleFrame();
+    }, EXTERNAL_SETTLE_DELAY_MS);
+  };
+  const onMove = (event: PointerEvent) => {
+    const session = state.drag;
+    if (!session || session.pointerId !== event.pointerId) return;
+    if (isScrollbarLocked(isElementMode, trackEl) || (event.pointerType === "mouse" && !(event.buttons & 1))) {
+      endDrag(true);
+      return;
+    }
+    if (!trackEl) return;
+    const fresh = readTargetLayout(trackEl, targetEl, state.metrics, effectiveDpr(state));
+    writeTargetScrollTop(
+      computeDragScrollTop({
+        startLocalHeadTop: session.startLocalHeadTop,
+        deltaY: event.clientY - session.startClientY,
+        maxHeadTop: fresh.maxHeadTop,
+        maxScroll: fresh.maxScroll,
+      }),
+      targetEl,
+    );
+    markScrolling();
+    scheduleFrame();
+  };
+  const onEnd = (event: PointerEvent) => {
+    if (state.drag && state.drag.pointerId === event.pointerId) endDrag(false);
+  };
+  const onBlur = () => endDrag(true);
+
+  if (targetEl) trackEl?.addEventListener("wheel", onWheel, { passive: false });
+  scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onLayoutChange, { passive: true });
+  window.addEventListener("pointerdown", onExternalPointerDown, { capture: true, passive: true });
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onEnd);
+  window.addEventListener("pointercancel", onEnd);
+  window.addEventListener("blur", onBlur);
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(onLayoutChange);
+    if (isElementMode) {
+      if (targetEl) resizeObserver.observe(targetEl);
+      if (contentEl) resizeObserver.observe(contentEl);
+    } else {
+      resizeObserver.observe(document.documentElement);
+      if (document.body) resizeObserver.observe(document.body);
+    }
+    if (trackEl) resizeObserver.observe(trackEl);
+  }
+
+  const occlusionObserver = createOcclusionObserver(
+    isElementMode,
+    trackEl,
+    () => {
+      cancelRaf();
+      syncFrame();
+    },
+    onLayoutChange,
+  );
+
+  state.metrics.dirty = true;
+  state.scrollDirty = true;
+  syncFrame();
+  scheduleFrame();
+
+  return () => {
+    trackEl?.removeEventListener("wheel", onWheel);
+    scrollTarget?.removeEventListener("scroll", onScroll);
+    window.removeEventListener("resize", onLayoutChange);
+    window.removeEventListener("pointerdown", onExternalPointerDown, { capture: true });
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onEnd);
+    window.removeEventListener("pointercancel", onEnd);
+    window.removeEventListener("blur", onBlur);
+    resizeObserver?.disconnect();
+    occlusionObserver?.disconnect();
+    cancelRaf();
+    pauseInteraction(state, endDrag);
+    state.scrollIdleTimer = clearTimer(state.scrollIdleTimer);
+    state.pressTimer = clearTimer(state.pressTimer);
+    state.pressedVisual = false;
+    clearHoverFlag(trackEl, state);
+    clearScrollingFlag(trackEl, state);
+    if (trackEl) delete trackEl.dataset.pressed;
+  };
 }
 
 function effectiveDpr(state: EngineState): number {
@@ -434,15 +651,17 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
   const desktopEnabled = useMediaQuery(DESKTOP_FINE_POINTER_QUERY, ENABLE_LONGCAT_SCROLLBAR);
   const reducedMotion = useMediaQuery(REDUCED_MOTION_QUERY, desktopEnabled);
   const [canFit, setCanFit] = useState<boolean>(true);
+  const [lowPowerFallback, setLowPowerFallback] = useState<boolean>(() => isElementMode && sharedLowPower);
   const [renderReady, setRenderReady] = useState(hasLongcatSprites);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<EngineState | null>(null);
-  if (!stateRef.current) stateRef.current = createEngineState(renderReady, reducedMotion);
+  if (!stateRef.current) stateRef.current = createEngineState(renderReady, reducedMotion, sharedLowPower);
   const state = stateRef.current;
 
-  const hostActive = desktopEnabled && canFit && renderReady;
+  const isScrollbarActive = desktopEnabled && !(isElementMode && lowPowerFallback);
+  const hostActive = isScrollbarActive && canFit && renderReady;
 
   const updateRenderReady = useCallback(
     (ready: boolean) => {
@@ -486,34 +705,29 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
       if (!trackEl || (isElementMode && !targetEl)) return true;
 
       if (isScrollbarLocked(isElementMode, trackEl)) {
-        clearSettleTimer(state);
-        if (state.dom.scrolling) {
-          state.dom.scrolling = false;
-          delete trackEl.dataset.scrolling;
-        }
+        pauseInteraction(state, endDragRef.current);
+        clearScrollingFlag(trackEl, state);
         clearHoverFlag(trackEl, state);
         setTrackFlags(trackEl, state, state.dom.show === true, false);
-        endDragRef.current(true);
-        // Settle any mid-wobble / mid-squash frame to neutral before sleeping behind an overlay.
-        state.anim = createInitialAnim();
         if (state.layout?.visible && state.layout.canFit && state.renderReady) {
           renderCanvasIfChanged(state, geometry, state.layout, state.metrics.trackHeight, effectiveDpr(state));
         }
         return true;
       }
 
-      if (nowMs !== undefined && updateLongcatFrameBudget(state.budget, nowMs) && state.budget.lowPower) {
-        state.anim = createInitialAnim();
+      if (
+        sampleFrameBudget(trackEl, state, isElementMode, nowMs, endDragRef.current, () => setLowPowerFallback(true))
+      ) {
+        return true;
       }
 
       const isScrollOrDrag = state.scrollDirty || state.drag !== null;
-      if (
-        !isScrollOrDrag &&
-        nowMs !== undefined &&
-        state.lastRenderTime > 0 &&
-        nowMs - state.lastRenderTime < MIN_IDLE_ANIM_INTERVAL_MS
-      ) {
-        return false;
+      if (!isScrollOrDrag && nowMs !== undefined && state.lastRenderTime > 0) {
+        const sinceRender = nowMs - state.lastRenderTime;
+        if (sinceRender < MIN_IDLE_ANIM_INTERVAL_MS) {
+          if (sinceRender > 0 && sinceRender < HIGH_REFRESH_FRAME_MS) state.highRefreshDisplay = true;
+          return false;
+        }
       }
       state.scrollDirty = false;
 
@@ -532,6 +746,10 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
 
       const settled = stepFrameAnim(state, freezeAnim, nowMs);
       if (nowMs !== undefined) {
+        if (state.lastFrameTime !== null) {
+          const dt = nowMs - state.lastFrameTime;
+          if (dt > 0 && dt < HIGH_REFRESH_FRAME_MS) state.highRefreshDisplay = true;
+        }
         state.lastFrameTime = nowMs;
         state.lastRenderTime = nowMs;
       }
@@ -542,18 +760,34 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
   );
 
   const scheduleFrame = useCallback(() => {
-    if (typeof window === "undefined" || state.rafId !== null) return;
+    if (typeof window === "undefined") return;
+    if (state.scrollDirty || state.drag !== null) {
+      state.idleAnimTimer = clearTimer(state.idleAnimTimer);
+    }
+    if (state.rafId !== null || state.idleAnimTimer !== null) return;
     const step = (now: number) => {
       state.rafId = null;
       const settled = syncFrame(now);
-      if (!settled && desktopEnabled && !state.reducedMotion && !state.budget.lowPower) {
-        state.rafId = window.requestAnimationFrame(step);
+      if (!settled && isScrollbarActive && !state.reducedMotion && !state.budget.lowPower) {
+        if (state.scrollDirty || state.drag !== null || !state.highRefreshDisplay) {
+          state.rafId = window.requestAnimationFrame(step);
+        } else {
+          // On high-refresh displays (120–240Hz), defer pure inertia tail frames (~60fps) without dropping 60Hz monitors.
+          state.idleAnimTimer = window.setTimeout(() => {
+            state.idleAnimTimer = null;
+            if (state.rafId === null) {
+              state.rafId = window.requestAnimationFrame(step);
+            }
+          }, IDLE_ANIM_DEFER_MS);
+        }
       } else {
         state.lastFrameTime = null;
+        state.interactionActive = false;
+        if (!state.budget.lowPower) resetLongcatFrameBudgetWindow(state.budget);
       }
     };
     state.rafId = window.requestAnimationFrame(step);
-  }, [desktopEnabled, state, syncFrame]);
+  }, [isScrollbarActive, state, syncFrame]);
 
   const endDrag = useCallback(
     (silent = false) => {
@@ -567,10 +801,7 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
           // Ignore if already released by the browser.
         }
       }
-      if (state.pressTimer !== null) {
-        window.clearTimeout(state.pressTimer);
-        state.pressTimer = null;
-      }
+      state.pressTimer = clearTimer(state.pressTimer);
       const trackEl = trackRef.current;
       if (trackEl) {
         delete trackEl.dataset.dragging;
@@ -605,30 +836,28 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
   const markScrolling = useCallback(() => {
     const trackEl = trackRef.current;
     if (!trackEl || isScrollbarLocked(isElementMode, trackEl)) return;
-    clearSettleTimer(state);
+    state.settleTimer = clearTimer(state.settleTimer);
     state.scrollDirty = true;
+    state.interactionActive = true;
     if (!state.dom.scrolling && !state.budget.lowPower) {
       state.dom.scrolling = true;
       trackEl.dataset.scrolling = "true";
     }
-    if (state.scrollIdleTimer !== null) window.clearTimeout(state.scrollIdleTimer);
+    state.scrollIdleTimer = clearTimer(state.scrollIdleTimer);
     state.scrollIdleTimer = window.setTimeout(() => {
       state.scrollIdleTimer = null;
-      if (state.dom.scrolling) {
-        state.dom.scrolling = false;
-        if (trackRef.current) delete trackRef.current.dataset.scrolling;
-      }
+      clearScrollingFlag(trackRef.current, state);
     }, SCROLL_IDLE_DELAY_MS);
   }, [isElementMode, state]);
 
   useEffect(() => {
-    if (!desktopEnabled) {
+    if (!isScrollbarActive) {
       updateRenderReady(false);
       return;
     }
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let active = true;
+    let mounted = true;
     const fallback = () => {
       updateRenderReady(false);
       endDragRef.current(true);
@@ -644,7 +873,7 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
     }
     state.renderer = renderer;
     const drawWhenReady = () => {
-      if (!active || !hasLongcatSprites()) return;
+      if (!mounted || !hasLongcatSprites()) return;
       state.rc = createInitialRenderCache();
       state.metrics.dirty = true;
       state.scrollDirty = true;
@@ -653,29 +882,32 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
       scheduleFrame();
     };
     const onLost = () => {
-      active = false;
+      mounted = false;
       fallback();
     };
     const onRestored = () => {
-      active = true;
+      mounted = true;
       drawWhenReady();
     };
     canvas.addEventListener("contextlost", onLost);
     canvas.addEventListener("contextrestored", onRestored);
 
     if (hasLongcatSprites()) {
-      drawWhenReady();
+      // Listeners effect immediately follows in the same commit and runs the single initial syncFrame().
+      state.rc = createInitialRenderCache();
+      state.scrollDirty = true;
+      updateRenderReady(true);
     } else {
       updateRenderReady(false);
       Promise.all([loadSharedLongcatSprite("noodle"), loadSharedLongcatSprite("sit")])
         .then(drawWhenReady)
         .catch(() => {
-          if (active) fallback();
+          if (mounted) fallback();
         });
     }
 
     return () => {
-      active = false;
+      mounted = false;
       canvas.removeEventListener("contextlost", onLost);
       canvas.removeEventListener("contextrestored", onRestored);
       renderer.dispose();
@@ -683,164 +915,57 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
       state.rc = createInitialRenderCache();
       state.dom = { show: null, interactive: null, scrolling: false };
     };
-  }, [desktopEnabled, scheduleFrame, state, syncFrame, updateRenderReady]);
+  }, [isScrollbarActive, scheduleFrame, state, syncFrame, updateRenderReady]);
 
   useEffect(() => {
-    if (!desktopEnabled) {
-      endDrag(true);
-      clearSettleTimer(state);
-      state.anim = createInitialAnim();
+    if (!isScrollbarActive) {
+      pauseInteraction(state, endDrag);
       state.lastCanFit = null;
       state.history = { headTop: null, progress: null, pose: null };
       state.hovered = false;
       state.pressedVisual = false;
       return;
     }
-
-    const trackEl = trackRef.current;
-    const targetEl = targetRef?.current ?? null;
-    const scrollTarget: Window | HTMLElement | null = isElementMode ? targetEl : window;
-    const cancelRaf = () => {
-      if (state.rafId !== null) {
-        window.cancelAnimationFrame(state.rafId);
-        state.rafId = null;
-        state.lastFrameTime = null;
-      }
-    };
-    const onScroll = () => {
-      markScrolling();
-      scheduleFrame();
-    };
-    const onLayoutChange = () => {
-      state.metrics.dirty = true;
-      state.scrollDirty = true;
-      scheduleFrame();
-    };
-    const onWheel = (event: WheelEvent) => {
-      if (targetEl) forwardElementWheel(event, targetEl);
-    };
-    // Yield pending tail frames immediately so clicks (e.g. opening a lightbox) get the next frame,
-    // then settle the canvas to neutral once the interaction frame passes.
-    const onExternalPointerDown = (event: PointerEvent) => {
-      if (state.drag || state.scrollDirty || state.rafId === null) return;
-      if (trackEl && event.target instanceof Node && trackEl.contains(event.target)) return;
-      cancelRaf();
-      clearHoverFlag(trackEl, state);
-      state.anim = createInitialAnim();
-      clearSettleTimer(state);
-      state.settleTimer = window.setTimeout(() => {
-        state.settleTimer = null;
-        if (!trackRef.current || isScrollbarLocked(isElementMode, trackRef.current)) return;
-        state.scrollDirty = true;
-        scheduleFrame();
-      }, EXTERNAL_SETTLE_DELAY_MS);
-    };
-    const onMove = (event: PointerEvent) => {
-      const session = state.drag;
-      if (!session || session.pointerId !== event.pointerId) return;
-      if (isScrollbarLocked(isElementMode, trackEl) || (event.pointerType === "mouse" && !(event.buttons & 1))) {
-        endDrag(true);
-        return;
-      }
-      if (!trackEl) return;
-      const fresh = readTargetLayout(trackEl, targetEl, state.metrics, effectiveDpr(state));
-      writeTargetScrollTop(
-        computeDragScrollTop({
-          startLocalHeadTop: session.startLocalHeadTop,
-          deltaY: event.clientY - session.startClientY,
-          maxHeadTop: fresh.maxHeadTop,
-          maxScroll: fresh.maxScroll,
-        }),
-        targetEl,
-      );
-      markScrolling();
-      scheduleFrame();
-    };
-    const onEnd = (event: PointerEvent) => {
-      if (state.drag && state.drag.pointerId === event.pointerId) endDrag(false);
-    };
-    const onBlur = () => endDrag(true);
-
-    if (targetEl) trackEl?.addEventListener("wheel", onWheel, { passive: false });
-    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onLayoutChange, { passive: true });
-    window.addEventListener("pointerdown", onExternalPointerDown, { capture: true, passive: true });
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
-    window.addEventListener("blur", onBlur);
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(onLayoutChange);
-      if (isElementMode) {
-        if (targetEl) resizeObserver.observe(targetEl);
-        if (contentRef?.current) resizeObserver.observe(contentRef.current);
-      } else {
-        resizeObserver.observe(document.documentElement);
-        if (document.body) resizeObserver.observe(document.body);
-      }
-      if (trackEl) resizeObserver.observe(trackEl);
-    }
-
-    const occlusionObserver = createOcclusionObserver(
+    return attachScrollbarListeners({
       isElementMode,
-      trackEl,
-      () => {
-        cancelRaf();
-        syncFrame();
-      },
-      onLayoutChange,
-    );
-
-    state.metrics.dirty = true;
-    state.scrollDirty = true;
-    syncFrame();
-    scheduleFrame();
-
-    return () => {
-      trackEl?.removeEventListener("wheel", onWheel);
-      scrollTarget?.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onLayoutChange);
-      window.removeEventListener("pointerdown", onExternalPointerDown, { capture: true });
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      window.removeEventListener("blur", onBlur);
-      resizeObserver?.disconnect();
-      occlusionObserver?.disconnect();
-      cancelRaf();
-      clearSettleTimer(state);
-      if (state.scrollIdleTimer !== null) window.clearTimeout(state.scrollIdleTimer);
-      state.scrollIdleTimer = null;
-      endDrag(true);
-      if (state.pressTimer !== null) window.clearTimeout(state.pressTimer);
-      state.pressTimer = null;
-      state.pressedVisual = false;
-      clearHoverFlag(trackEl, state);
-      state.dom.scrolling = false;
-      if (trackEl) delete trackEl.dataset.pressed;
-    };
-  }, [contentRef, desktopEnabled, endDrag, isElementMode, markScrolling, scheduleFrame, state, syncFrame, targetRef]);
+      trackEl: trackRef.current,
+      targetEl: targetRef?.current ?? null,
+      contentEl: contentRef?.current ?? null,
+      trackRef,
+      state,
+      markScrolling,
+      scheduleFrame,
+      syncFrame,
+      endDrag,
+    });
+  }, [
+    contentRef,
+    endDrag,
+    isElementMode,
+    isScrollbarActive,
+    markScrolling,
+    scheduleFrame,
+    state,
+    syncFrame,
+    targetRef,
+  ]);
 
   useEffect(() => {
     state.reducedMotion = reducedMotion;
-    if (!desktopEnabled) return;
+    if (!isScrollbarActive) return;
     state.scrollDirty = true;
     scheduleFrame();
-  }, [desktopEnabled, reducedMotion, scheduleFrame, state]);
+  }, [isScrollbarActive, reducedMotion, scheduleFrame, state]);
 
   const startDrag = useCallback(
     (event: ReactPointerEvent<HTMLElement>, startLocalHeadTop: number) => {
       if (state.drag) endDrag(true);
-      clearSettleTimer(state);
+      state.settleTimer = clearTimer(state.settleTimer);
       const captureTarget = event.currentTarget;
       state.drag = { pointerId: event.pointerId, startClientY: event.clientY, startLocalHeadTop, captureTarget };
-      if (state.pressTimer !== null) {
-        window.clearTimeout(state.pressTimer);
-        state.pressTimer = null;
-      }
+      state.pressTimer = clearTimer(state.pressTimer);
       state.pressedVisual = true;
+      state.interactionActive = true;
       state.dragStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
       if (trackRef.current) {
         trackRef.current.dataset.dragging = "true";
@@ -912,7 +1037,7 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
     [isElementMode, markScrolling, startDrag, state, syncFrame, targetRef],
   );
 
-  if (!desktopEnabled) return null;
+  if (!isScrollbarActive) return null;
 
   return (
     <div
@@ -937,12 +1062,17 @@ export function LongcatScrollbar({ className, targetRef, contentRef }: LongcatSc
       />
       <div
         aria-hidden="true"
-        className="longcat-glow pointer-events-none absolute inset-y-1 left-1/2 w-[36px] -translate-x-1/2 rounded-full opacity-0"
+        className="longcat-glow pointer-events-none absolute inset-y-1 left-1/2 w-[36px] -translate-x-1/2 rounded-full opacity-0 will-change-[opacity]"
       />
       <canvas
         ref={canvasRef}
         className="pointer-events-none absolute top-0 z-[1] block h-full select-none"
-        style={{ width: `${geometry.canvasWidth}px`, right: `${-geometry.canvasRightBleed}px` }}
+        style={{
+          width: `${geometry.canvasWidth}px`,
+          right: `${-geometry.canvasRightBleed}px`,
+          contain: "layout style paint",
+          transform: "translateZ(0)",
+        }}
       />
     </div>
   );

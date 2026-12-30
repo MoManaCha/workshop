@@ -9,6 +9,7 @@ import {
   LONGCAT_SIT_METRICS,
   LONGCAT_SPRITE_METRICS,
   LONGCAT_VIEWPORT_SIZING,
+  resetLongcatFrameBudgetWindow,
   stepLongcatAnim,
   updateLongcatFrameBudget,
 } from "../web/src/components/ui/longcatScrollbarMath";
@@ -298,11 +299,20 @@ describe("longcat scrollbar interactions and spring settling", () => {
     expect(updateLongcatFrameBudget(budget, 1560)).toBe(true);
     expect(budget.lowPower).toBe(true);
 
-    // Four consecutive fast frames (<40ms) self-recover full effects.
-    expect(updateLongcatFrameBudget(budget, 1576)).toBe(false);
-    expect(updateLongcatFrameBudget(budget, 1592)).toBe(false);
-    expect(updateLongcatFrameBudget(budget, 1608)).toBe(false);
-    expect(updateLongcatFrameBudget(budget, 1624)).toBe(true);
+    // Resetting the window across non-continuous scroll pauses clears stale counters without flipping lowPower.
+    resetLongcatFrameBudgetWindow(budget);
+    expect(budget.lastSampleTime).toBeNull();
+    expect(budget.slowFrames).toBe(0);
+    expect(budget.fastFrames).toBe(0);
+    expect(budget.lowPower).toBe(true);
+
+    // After resetting the window in low-power mode, recovery still requires 4 consecutive fast frames (<40ms).
+    expect(updateLongcatFrameBudget(budget, 2000)).toBe(false);
+    expect(updateLongcatFrameBudget(budget, 2016)).toBe(false);
+    expect(updateLongcatFrameBudget(budget, 2032)).toBe(false);
+    expect(updateLongcatFrameBudget(budget, 2048)).toBe(false);
+    expect(budget.lowPower).toBe(true);
+    expect(updateLongcatFrameBudget(budget, 2064)).toBe(true);
     expect(budget.lowPower).toBe(false);
   });
 });

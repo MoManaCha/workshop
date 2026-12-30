@@ -212,7 +212,7 @@ function renderSit(
   }
 
   const sinPhase = anim.jelly !== 0 ? Math.sin(anim.jellyPhase * 20) : 0;
-  const rows = 14;
+  const rows = 9;
   const overlap = 0.75 / dpr;
   const srcH = sprite.height;
   const srcW = sprite.width;
@@ -253,14 +253,21 @@ function renderNoodleMid(
   const { bodyW } = LONGCAT_SPRITE_METRICS;
   const { scale, midHeight, midNatural } = layout;
   const hasJelly = Math.abs(anim.jelly) > 0.01;
-  const midRows = hasJelly
-    ? Math.max(16, Math.min(28, Math.ceil(midHeight / 22)))
-    : Math.max(10, Math.min(18, Math.ceil(midHeight / 34)));
   const thin = computeNoodleWaistThin(midHeight, midNatural);
   const midBaseW = bodyW * 1.12 * scale;
-  const phaseBase = anim.jellyPhase * 22;
   const midSrcW = midSprite.width;
   const midSrcH = midSprite.height;
+
+  if (!hasJelly && thin < 0.004) {
+    ctx.setTransform(dpr, 0, 0, dpr, centerX * dpr, upperBottomY * dpr);
+    ctx.drawImage(midSprite, 0, 0, midSrcW, midSrcH, -midBaseW * 0.5, -overlap, midBaseW, midHeight + overlap * 2);
+    return;
+  }
+
+  const midRows = hasJelly
+    ? Math.max(10, Math.min(16, Math.ceil(midHeight / 40)))
+    : Math.max(6, Math.min(10, Math.ceil(midHeight / 60)));
+  const phaseBase = anim.jellyPhase * 22;
 
   for (let i = 0; i < midRows; i++) {
     const t0 = i / midRows;
@@ -311,7 +318,7 @@ function renderNoodleUpper(
     return;
   }
 
-  const upperRows = 10;
+  const upperRows = 7;
   const upperSrcW = upperSprite.width;
   const upperSrcH = upperSprite.height;
   for (let i = 0; i < upperRows; i++) {
@@ -385,6 +392,9 @@ export function createLongcatRenderer(canvas: HTMLCanvasElement, onUnavailable: 
       lastPixelW = pixelW;
       lastPixelH = pixelH;
       hasContent = false;
+      // Sprites are already progressively downsampled 1:1 to physical pixels, so bilinear filtering stays crisp and fast.
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "low";
     }
     if (lastCssW !== cssWidth || lastCssH !== cssHeight) {
       canvas.style.width = `${cssWidth}px`;
@@ -405,8 +415,6 @@ export function createLongcatRenderer(canvas: HTMLCanvasElement, onUnavailable: 
       if (hasContent) {
         ctx.clearRect(0, dirtyTopPx, canvas.width, Math.max(1, dirtyBottomPx - dirtyTopPx));
       }
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
 
       if (layout.pose === "sit") {
         renderSit(ctx, sprites.sit, dpr, centerX, layout, anim);

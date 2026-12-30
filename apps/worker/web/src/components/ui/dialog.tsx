@@ -12,8 +12,9 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
-import { LONGCAT_INITIAL_HOST_STATE, LongcatScrollbar } from "./longcat-scrollbar";
+import { getInitialLongcatHostState, LongcatScrollbar } from "./longcat-scrollbar";
 import { useMediaQuery, useSheetPullDismiss } from "./use-sheet-pull-dismiss";
 
 const Dialog = DialogPrimitive.Root;
@@ -275,6 +276,9 @@ function DialogBody({
   const registerScrollBody = useSheetScrollBodyRef();
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  // Freeze per-mount initial host state so subsequent DialogBody re-renders never overwrite
+  // LongcatScrollbar's imperative `dataset.longcatScrollHost` transitions.
+  const [initialLongcatHostState] = useState(getInitialLongcatHostState);
   const setBodyNode = useCallback(
     (node: HTMLDivElement | null) => {
       bodyRef.current = node;
@@ -297,7 +301,7 @@ function DialogBody({
   }
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
-      <div ref={setBodyNode} data-longcat-scroll-host={LONGCAT_INITIAL_HOST_STATE} className={bodyClassName} {...props}>
+      <div ref={setBodyNode} data-longcat-scroll-host={initialLongcatHostState} className={bodyClassName} {...props}>
         <div ref={contentRef} className="flex min-w-0 flex-col gap-[inherit]">
           {children}
         </div>

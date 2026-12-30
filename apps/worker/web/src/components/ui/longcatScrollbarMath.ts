@@ -360,6 +360,16 @@ const SLOW_FRAME_MAX_GAP_MS = 500;
 const FAST_FRAME_RECOVERY_MS = 40;
 
 /**
+ * Clear consecutive slow/fast frame counters across idle pauses or non-scroll interruptions
+ * without altering the current `lowPower` latch.
+ */
+export function resetLongcatFrameBudgetWindow(budget: LongcatFrameBudget): void {
+  budget.lastSampleTime = null;
+  budget.slowFrames = 0;
+  budget.fastFrames = 0;
+}
+
+/**
  * Detect sustained software-GPU / frame-starved rendering from consecutive active rAF gaps,
  * reset counters across idle gaps, and automatically recover full effects once frames speed up.
  */
